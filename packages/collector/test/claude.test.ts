@@ -49,6 +49,68 @@ describe("parseClaudeLine", () => {
   });
 });
 
+describe("parseClaudeLine robustness", () => {
+  it("returns [] for JSON that parses to a non-object", () => {
+    expect(parseClaudeLine("null")).toEqual([]);
+    expect(parseClaudeLine("true")).toEqual([]);
+    expect(parseClaudeLine("42")).toEqual([]);
+    expect(parseClaudeLine("[1,2]")).toEqual([]);
+  });
+  it("skips non-object elements in message.content", () => {
+    const line = JSON.stringify({
+      type: "assistant", timestamp: "t",
+      message: { content: [null, 42, "str", { type: "text", text: "ok" }] },
+    });
+    expect(parseClaudeLine(line)).toEqual([
+      { ts: "t", type: "assistant_msg", text: "ok", filesTouched: [] },
+    ]);
+  });
+  it("ignores non-object tool_use input", () => {
+    const line = JSON.stringify({
+      type: "assistant", timestamp: "t",
+      message: { content: [{ type: "tool_use", name: "Edit", input: "not an object" }] },
+    });
+    expect(parseClaudeLine(line)[0]).toMatchObject({ type: "tool_use", text: "{}", filesTouched: [] });
+  });
+});
+
+describe("parseClaudeLine schema bound clamping", () => {
+  it("clamps oversized toolName to 200 chars and ts to 64 chars", () => {
+    const line = JSON.stringify({
+      type: "assistant", timestamp: "T".repeat(100),
+      message: { content: [{ type: "tool_use", name: "X".repeat(250), input: {} }] },
+    });
+    const [e] = parseClaudeLine(line);
+    expect(e.toolName).toHaveLength(200);
+    expect(e.ts).toHaveLength(64);
+  });
+  it("drops edited file paths longer than 1024 chars", () => {
+    const line = JSON.stringify({
+      type: "assistant", timestamp: "t",
+      message: { content: [{ type: "tool_use", name: "Write", input: { file_path: `/a/${"x".repeat(1100)}` } }] },
+    });
+    expect(parseClaudeLine(line)[0].filesTouched).toEqual([]);
+  });
+  it("keeps digest-trimmed strings well-formed across surrogate pairs", () => {
+    // Leading "a" shifts the 200-char cut into the middle of a surrogate pair.
+    const line = JSON.stringify({
+      type: "assistant", timestamp: "t",
+      message: { content: [{ type: "tool_use", name: "Bash", input: { command: `a${"😀".repeat(150)}` } }] },
+    });
+    const [e] = parseClaudeLine(line);
+    expect(e.text.isWellFormed()).toBe(true);
+  });
+  it("keeps 30k-truncated text well-formed across surrogate pairs", () => {
+    const line = JSON.stringify({
+      type: "assistant", timestamp: "t",
+      message: { content: [{ type: "text", text: `a${"😀".repeat(15_000)}` }] },
+    });
+    const [e] = parseClaudeLine(line);
+    expect(e.text).toHaveLength(30_000);
+    expect(e.text.isWellFormed()).toBe(true);
+  });
+});
+
 describe("extractClaudeMeta", () => {
   it("pulls session metadata from a message line", () => {
     expect(extractClaudeMeta(userLine)).toEqual({
@@ -58,5 +120,10 @@ describe("extractClaudeMeta", () => {
   });
   it("returns null for non-message lines", () => {
     expect(extractClaudeMeta(JSON.stringify({ type: "mode" }))).toBeNull();
+  });
+  it("returns null for JSON that parses to a non-object", () => {
+    expect(extractClaudeMeta("null")).toBeNull();
+    expect(extractClaudeMeta("true")).toBeNull();
+    expect(extractClaudeMeta("[1]")).toBeNull();
   });
 });
