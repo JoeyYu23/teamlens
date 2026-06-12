@@ -30,6 +30,20 @@ describe("read endpoints", () => {
     expect(a1.overlapsWith).toEqual(["a2"]);
   });
 
+  it("GET /api/sessions/:id returns one session with summary regardless of status", async () => {
+    const res = await app.inject({ url: "/api/sessions/a1" });
+    expect(res.statusCode).toBe(200);
+    const s = res.json().session;
+    expect(s.one_liner).toBe("fixing signup");
+    expect(s.member_name).toBe("ycy");
+    expect(s.status_emoji).toBe("🔧");
+    const ended = await app.inject({ url: "/api/sessions/old" });
+    expect(ended.statusCode).toBe(200);
+    expect(ended.json().session.status).toBe("ended");
+    const missing = await app.inject({ url: "/api/sessions/nope" });
+    expect(missing.statusCode).toBe(404);
+  });
+
   it("GET /api/sessions/:id/events paginates", async () => {
     const res = await app.inject({ url: "/api/sessions/a1/events?limit=1" });
     expect(res.json().events).toHaveLength(1);

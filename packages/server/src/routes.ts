@@ -28,24 +28,36 @@ export function computeOverlaps(
   return out;
 }
 
+// Shared row shape for the now-view list and the single-session lookup.
+const SESSION_SELECT = `
+  select s.id, s.tool, s.project_path, s.git_branch, s.status, s.last_activity_at,
+         m.name as member_name,
+         coalesce(su.one_liner, '') as one_liner,
+         coalesce(su.current_task, '') as current_task,
+         coalesce(su.status_emoji, '🔧') as status_emoji,
+         coalesce(su.files_touched_agg, '{}') as files_touched_agg,
+         coalesce(su.decision_flags, '[]') as decision_flags
+  from sessions s
+  join members m on m.id = s.member_id
+  left join summaries su on su.session_id = s.id`;
+
 export function registerRoutes(app: FastifyInstance) {
   app.get("/api/now", async () => {
     // TODO: scope by team_id when reads get auth
-    const r = await pool.query(`
-      select s.id, s.tool, s.project_path, s.git_branch, s.status, s.last_activity_at,
-             m.name as member_name,
-             coalesce(su.one_liner, '') as one_liner,
-             coalesce(su.current_task, '') as current_task,
-             coalesce(su.status_emoji, '🔧') as status_emoji,
-             coalesce(su.files_touched_agg, '{}') as files_touched_agg,
-             coalesce(su.decision_flags, '[]') as decision_flags
-      from sessions s
-      join members m on m.id = s.member_id
-      left join summaries su on su.session_id = s.id
+    const r = await pool.query(`${SESSION_SELECT}
       where s.status in ('active', 'idle')
       order by s.last_activity_at desc`);
     const overlaps = computeOverlaps(r.rows);
     return { sessions: r.rows.map((row) => ({ ...row, overlapsWith: overlaps.get(row.id) ?? [] })) };
+  });
+
+  // Single session for the drill-down's pinned summary card; any status, so a
+  // just-ended session's page keeps working.
+  app.get("/api/sessions/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const r = await pool.query(`${SESSION_SELECT} where s.id = $1`, [id]);
+    if (r.rows.length === 0) return reply.code(404).send({ error: "not found" });
+    return { session: r.rows[0] };
   });
 
   app.get("/api/sessions/:id/events", async (req, reply) => {

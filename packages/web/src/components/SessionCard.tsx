@@ -1,5 +1,18 @@
 import { Link } from "react-router-dom";
-import type { NowSession } from "../api";
+import type { DecisionFlag, NowSession } from "../api";
+
+// Shared by the now-view card and the drill-down's pinned summary card.
+export function DecisionFlags({ flags }: { flags: DecisionFlag[] }) {
+  return (
+    <>
+      {flags.map((d, i) => (
+        <div key={i} className="mt-1 rounded bg-yellow-900/40 px-2 py-0.5 text-xs text-yellow-300">
+          ⚠️ {d.detail}
+        </div>
+      ))}
+    </>
+  );
+}
 
 export function SessionCard({ s }: { s: NowSession }) {
   const repo = s.project_path.split("/").pop();
@@ -16,11 +29,7 @@ export function SessionCard({ s }: { s: NowSession }) {
           {s.files_touched_agg.length > 3 ? ` (+${s.files_touched_agg.length - 3})` : ""}
         </div>
       )}
-      {s.decision_flags.map((d, i) => (
-        <div key={i} className="mt-1 rounded bg-yellow-900/40 px-2 py-0.5 text-xs text-yellow-300">
-          ⚠️ {d.detail}
-        </div>
-      ))}
+      <DecisionFlags flags={s.decision_flags} />
       {s.overlapsWith.length > 0 && (
         <div className="mt-1 text-xs text-orange-400">⟡ file overlap with another session</div>
       )}

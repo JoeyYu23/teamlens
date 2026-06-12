@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { fetchEvents, type SessionEvent } from "../api";
+import { fetchEvents, fetchSession, type SessionDetail, type SessionEvent } from "../api";
 import { useLive } from "../useLive";
+import { DecisionFlags } from "../components/SessionCard";
 
 const styles: Record<string, string> = {
   user_prompt: "border-blue-700 bg-blue-950/40",
@@ -43,8 +44,25 @@ const EventRow = memo(function EventRow({ e }: { e: SessionEvent }) {
   );
 });
 
+// Compact version of the now-view SessionCard, pinned above the timeline so
+// the current summary stays visible while scrolling events.
+function PinnedSummary({ s }: { s: SessionDetail }) {
+  const repo = s.project_path.split("/").pop();
+  return (
+    <div className="sticky top-0 z-10 rounded-lg border border-zinc-700 bg-zinc-900 p-4">
+      <div className="text-sm text-zinc-400">
+        <span aria-hidden="true">{s.status_emoji}</span> {s.member_name} · {repo}
+        {s.git_branch ? ` · ${s.git_branch}` : ""} · {s.status}
+      </div>
+      <div className="mt-1 text-zinc-100">{s.one_liner || "(summarizing…)"}</div>
+      <DecisionFlags flags={s.decision_flags} />
+    </div>
+  );
+}
+
 function SessionTimeline({ id }: { id: string }) {
   const [events, setEvents] = useState<SessionEvent[]>([]);
+  const [session, setSession] = useState<SessionDetail | null>(null);
   const [failed, setFailed] = useState(false);
   const lastId = useRef(0);
   // Loads run strictly one at a time through this promise chain: a concurrent
@@ -74,11 +92,22 @@ function SessionTimeline({ id }: { id: string }) {
     });
   }, [id]);
 
-  useEffect(() => { loadMore(); }, [loadMore]);
-  useLive((msg) => { if (msg.sessionId === id) loadMore(); });
+  const loadSummary = useCallback(() => {
+    fetchSession(id)
+      .then((d) => setSession(d.session))
+      .catch(() => { /* transient API failure: keep previous card */ });
+  }, [id]);
+
+  useEffect(() => { loadMore(); loadSummary(); }, [loadMore, loadSummary]);
+  useLive((msg) => {
+    if (msg.sessionId !== id) return;
+    loadMore();
+    if (msg.type === "summary") loadSummary();
+  });
 
   return (
     <div className="mx-auto max-w-3xl space-y-2 p-6">
+      {session && <PinnedSummary s={session} />}
       {failed && events.length === 0 && (
         <p className="text-zinc-500">failed to load — retrying on next update</p>
       )}
