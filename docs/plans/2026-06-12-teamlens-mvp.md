@@ -706,12 +706,15 @@ export function isAllowed(projectPath: string, allowlist: string[]): boolean {
 
 ## Task 7: Pusher + collector daemon entry
 
+> **Amended 2026-06-12 (post-review, as-built):** the original sketch had a poison-pill bug (any failed batch blocked all sessions forever). As built: 4xx responses drop the batch (retry can never succeed), transient failures (network/5xx/timeout) requeue and the flush loop continues to other sessions; per-session queues are capped at 5000 events (oldest dropped); overlapping flush ticks are guarded and fetches carry a 10s abort timeout; failure logs are rate-limited (~1/min) with a recovery line. The daemon serializes reads per file via a promise chain (rapid chokidar events would otherwise duplicate lines), keys the new-file window on `birthtimeMs` (mtime would re-push every active session's history on daemon restart), handles `unlink` (stale-offset reset) and watcher `error` events, and ignores non-`.jsonl` files at the watcher level. chokidar v5 tolerates a missing watch root (verified), so no existsSync guard is needed.
+
 **Files:**
 - Create: `packages/collector/src/pusher.ts`, `packages/collector/src/daemon.ts`, `packages/collector/src/index.ts`
-- Test: `packages/collector/test/pusher.test.ts`
+- Test: `packages/collector/test/pusher.test.ts`, `packages/collector/test/daemon.test.ts`
 
-**Step 1: Failing test (pusher only — daemon is glue, verified in Task 15 smoke test)**
+**Step 1: Failing tests (pusher behavior + the pure initial-offset rule; the rest of the daemon is glue, verified in Task 15 smoke test)**
 
+`packages/collector/test/pusher.test.ts`:
 ```ts
 import { describe, it, expect, vi } from "vitest";
 import { Pusher } from "../src/pusher.js";
@@ -720,7 +723,12 @@ const meta = {
   sessionId: "s1", tool: "claude_code" as const,
   projectPath: "/p", startedAt: "2026-06-12T00:00:00Z",
 };
+const meta2 = { ...meta, sessionId: "s2" };
 const ev = { ts: "2026-06-12T00:00:01Z", type: "user_prompt" as const, text: "hi", filesTouched: [] };
+
+function sessionOf(call: [string, { body?: unknown }]): string {
+  return JSON.parse(call[1].body as string).session.sessionId;
+}
 
 describe("Pusher", () => {
   it("batches events per session and POSTs with auth header", async () => {
@@ -734,7 +742,9 @@ describe("Pusher", () => {
     expect(init.headers.Authorization).toBe("Bearer tok");
     expect(JSON.parse(init.body).events).toHaveLength(2);
   });
+
   it("requeues on failure so the next flush retries", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ ok: false, status: 500 })
       .mockResolvedValueOnce({ ok: true });
@@ -743,6 +753,117 @@ describe("Pusher", () => {
     await p.flush();
     await p.flush();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    errSpy.mockRestore();
+  });
+
+  it("drops the batch on 4xx and still flushes other sessions", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = vi.fn().mockImplementation((_url: string, init: { body: string }) =>
+      Promise.resolve(JSON.parse(init.body).session.sessionId === "s1"
+        ? { ok: false, status: 400 }
+        : { ok: true }));
+    const p = new Pusher("http://srv", "tok", fetchMock);
+    p.enqueue(meta, [ev]);
+    p.enqueue(meta2, [ev]);
+    await p.flush();
+    // s1 rejected with 400, s2 still attempted in the same flush
+    expect(fetchMock.mock.calls.map(sessionOf)).toEqual(["s1", "s2"]);
+    expect(errSpy.mock.calls.some((c) =>
+      String(c[0]).includes("400") && String(c[0]).includes("s1"))).toBe(true);
+    await p.flush();
+    // s1 batch was dropped, not requeued: nothing left to send
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    errSpy.mockRestore();
+  });
+
+  it("requeues on 5xx but does not head-of-line-block other sessions", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = vi.fn().mockImplementation((_url: string, init: { body: string }) =>
+      Promise.resolve(JSON.parse(init.body).session.sessionId === "s1"
+        ? { ok: false, status: 500 }
+        : { ok: true }));
+    const p = new Pusher("http://srv", "tok", fetchMock);
+    p.enqueue(meta, [ev]);
+    p.enqueue(meta2, [ev]);
+    await p.flush();
+    // s2 must be flushed in the same tick despite s1 failing
+    expect(fetchMock.mock.calls.map(sessionOf)).toEqual(["s1", "s2"]);
+    await p.flush();
+    // s1 was requeued and retried on the next tick
+    expect(fetchMock.mock.calls.map(sessionOf)).toEqual(["s1", "s2", "s1"]);
+    errSpy.mockRestore();
+  });
+
+  it("caps each session queue at 5000 events, dropping the oldest", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    const p = new Pusher("http://srv", "tok", fetchMock);
+    p.enqueue(meta, Array.from({ length: 5001 }, (_, i) => ({ ...ev, text: `e${i}` })));
+    expect(p.pending("s1")).toBe(5000);
+    await p.flush();
+    const first = JSON.parse(fetchMock.mock.calls[0][1].body).events[0];
+    expect(first.text).toBe("e1"); // e0 (the oldest) was dropped
+    errSpy.mockRestore();
+  });
+
+  it("skips a flush tick while another flush is in flight", async () => {
+    let resolveFetch!: (v: { ok: boolean }) => void;
+    const fetchMock = vi.fn().mockImplementation(
+      () => new Promise((r) => { resolveFetch = r; }));
+    const p = new Pusher("http://srv", "tok", fetchMock);
+    p.enqueue(meta, [ev]);
+    const inFlight = p.flush();
+    await p.flush(); // must return immediately without a second splice/fetch
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    resolveFetch({ ok: true });
+    await inFlight;
+  });
+
+  it("sends an abort signal so a hung server cannot wedge flushes forever", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    const p = new Pusher("http://srv", "tok", fetchMock);
+    p.enqueue(meta, [ev]);
+    await p.flush();
+    expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("rate-limits consecutive failure logs and logs recovery", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 500 })
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: false, status: 500 })
+      .mockResolvedValue({ ok: true });
+    const p = new Pusher("http://srv", "tok", fetchMock);
+    p.enqueue(meta, [ev]);
+    await p.flush();
+    await p.flush();
+    await p.flush();
+    expect(errSpy.mock.calls.filter((c) => String(c[0]).includes("will retry"))).toHaveLength(1);
+    await p.flush();
+    expect(errSpy.mock.calls.some((c) => String(c[0]).includes("recovered"))).toBe(true);
+    errSpy.mockRestore();
+  });
+});
+```
+
+`packages/collector/test/daemon.test.ts`:
+```ts
+import { describe, it, expect } from "vitest";
+import { decideInitialOffset } from "../src/daemon.js";
+
+describe("decideInitialOffset", () => {
+  it("reads brand-new files from 0 (created within the 10s window)", () => {
+    expect(decideInitialOffset({ size: 100, birthtimeMs: 5_000 }, 9_000)).toBe(0);
+  });
+
+  it("starts older files at EOF so history is not re-pushed", () => {
+    expect(decideInitialOffset({ size: 100, birthtimeMs: 5_000 }, 20_000)).toBe(100);
+  });
+
+  it("keys on creation time, so an actively-written session (fresh mtime, old birthtime) is not re-read on daemon restart", () => {
+    const activeSession = { size: 4096, birthtimeMs: 0 }; // created long ago, still being appended
+    expect(decideInitialOffset(activeSession, 3_600_000)).toBe(4096);
   });
 });
 ```
@@ -757,8 +878,24 @@ import type { SessionEvent, SessionMeta } from "@teamlens/shared";
 
 type FetchLike = (url: string, init: RequestInit) => Promise<{ ok: boolean; status?: number }>;
 
+interface Queue {
+  meta: SessionMeta;
+  events: SessionEvent[];
+  dropped?: number;
+  dropLogged?: boolean;
+}
+
+const MAX_BATCH = 500;
+// Bound memory if the server is down for a long time: keep the newest events.
+const MAX_QUEUE = 5_000;
+const FETCH_TIMEOUT_MS = 10_000;
+// With a 2s flush tick this logs roughly once per minute while the server is down.
+const FAILURE_LOG_EVERY = 30;
+
 export class Pusher {
-  private queues = new Map<string, { meta: SessionMeta; events: SessionEvent[] }>();
+  private queues = new Map<string, Queue>();
+  private flushing = false;
+  private consecutiveFailures = 0;
 
   constructor(
     private serverUrl: string,
@@ -767,34 +904,98 @@ export class Pusher {
   ) {}
 
   enqueue(meta: SessionMeta, events: SessionEvent[]): void {
-    const q = this.queues.get(meta.sessionId);
-    if (q) q.events.push(...events);
-    else this.queues.set(meta.sessionId, { meta, events: [...events] });
+    let q = this.queues.get(meta.sessionId);
+    if (!q) {
+      q = { meta, events: [] };
+      this.queues.set(meta.sessionId, q);
+    }
+    q.events.push(...events);
+    const excess = q.events.length - MAX_QUEUE;
+    if (excess > 0) {
+      q.events.splice(0, excess);
+      q.dropped = (q.dropped ?? 0) + excess;
+      // Log once per session, not per tick: an overflowing session would
+      // otherwise spam a line on every enqueue while the server is down.
+      if (!q.dropLogged) {
+        q.dropLogged = true;
+        console.error(
+          `[pusher] ${meta.sessionId}: queue cap ${MAX_QUEUE} hit, dropped ${q.dropped} oldest events`,
+        );
+      }
+    }
+  }
+
+  /** Number of queued events for a session (exposed for tests). */
+  pending(sessionId: string): number {
+    return this.queues.get(sessionId)?.events.length ?? 0;
   }
 
   async flush(): Promise<void> {
-    for (const [sid, { meta, events }] of [...this.queues]) {
-      if (events.length === 0) { this.queues.delete(sid); continue; }
-      const batch = events.splice(0, 500);
-      try {
-        const res = await this.fetchFn(`${this.serverUrl}/api/ingest`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.token}` },
-          body: JSON.stringify({ session: meta, events: batch }),
-        });
-        if (!res.ok) throw new Error(`ingest failed: ${res.status}`);
-        if (events.length === 0) this.queues.delete(sid);
-      } catch (err) {
-        events.unshift(...batch);
-        console.error(`[pusher] ${sid}: ${String(err)} — will retry`);
-        return;
+    // A slow/hung server must not let interval ticks overlap and double-send.
+    if (this.flushing) return;
+    this.flushing = true;
+    try {
+      for (const [sid, q] of [...this.queues]) {
+        await this.flushSession(sid, q);
       }
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  // One session failing must not head-of-line-block the others, so this
+  // always returns (requeue or drop) and the flush loop continues.
+  private async flushSession(sid: string, q: Queue): Promise<void> {
+    if (q.events.length === 0) {
+      this.queues.delete(sid);
+      return;
+    }
+    const batch = q.events.splice(0, MAX_BATCH);
+    try {
+      const res = await this.fetchFn(`${this.serverUrl}/api/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.token}` },
+        body: JSON.stringify({ session: q.meta, events: batch }),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        // 4xx: the server rejected the batch as invalid — retrying can never
+        // succeed, so drop it instead of poisoning the queue forever.
+        if (res.status !== undefined && res.status >= 400 && res.status < 500) {
+          console.error(`[pusher] ${sid}: dropped batch of ${batch.length} (HTTP ${res.status})`);
+          return;
+        }
+        throw new Error(`ingest failed: ${res.status}`);
+      }
+      this.recordSuccess();
+      if (q.events.length === 0) this.queues.delete(sid);
+    } catch (err) {
+      // Transient (network error / 5xx / timeout): requeue at the front so
+      // ordering is preserved and the next tick retries.
+      q.events.unshift(...batch);
+      this.recordFailure(sid, err);
+    }
+  }
+
+  private recordSuccess(): void {
+    if (this.consecutiveFailures > 0) {
+      console.error(`[pusher] recovered after ${this.consecutiveFailures} failed attempts`);
+      this.consecutiveFailures = 0;
+    }
+  }
+
+  private recordFailure(sid: string, err: unknown): void {
+    this.consecutiveFailures += 1;
+    if (this.consecutiveFailures === 1 || this.consecutiveFailures % FAILURE_LOG_EVERY === 0) {
+      console.error(
+        `[pusher] ${sid}: ${String(err)} — will retry (failure #${this.consecutiveFailures})`,
+      );
     }
   }
 }
 ```
 
-`packages/collector/src/daemon.ts` — the glue (no unit test; covered by smoke test):
+`packages/collector/src/daemon.ts` — the glue (only `decideInitialOffset` is unit-tested; the rest is covered by the smoke test):
 ```ts
 import { watch } from "chokidar";
 import { homedir } from "node:os";
@@ -802,15 +1003,42 @@ import { join } from "node:path";
 import { statSync } from "node:fs";
 import type { SessionMeta, Tool } from "@teamlens/shared";
 import { readNewLines } from "./tailer.js";
-import { parseClaudeLine, extractClaudeMeta, type LineMeta, type ParsedEvent } from "./parsers/claude.js";
+import { parseClaudeLine, extractClaudeMeta } from "./parsers/claude.js";
 import { parseCodexLine, extractCodexMeta } from "./parsers/codex.js";
+import type { LineMeta, ParsedEvent } from "./parsers/util.js";
 import { isAllowed, type Config } from "./config.js";
 import { Pusher } from "./pusher.js";
 
 interface FileState {
-  offset: number;
+  // null until the first (serialized) processFile call initializes it.
+  offset: number | null;
   meta?: SessionMeta;
   denied?: boolean;
+  // Per-file promise chain: serializes all reads of this path so overlapping
+  // chokidar events never read the same offset twice (duplicate pushes).
+  chain: Promise<void>;
+}
+
+// Files created within this window are treated as brand-new sessions and
+// read from offset 0 (see decideInitialOffset).
+const NEW_FILE_WINDOW_MS = 10_000;
+
+const FLUSH_INTERVAL_MS = 2_000;
+
+export interface InitialOffsetStats {
+  size: number;
+  birthtimeMs: number;
+}
+
+// chokidar fires `add` for a brand-new session file with its first lines
+// already written; starting at EOF would drop the opening user prompt (which
+// the now-view summary leads with). Files created within the last 10s are
+// read from 0; older files start at EOF so history is not re-pushed.
+// Keyed on creation time (birthtimeMs, real on macOS/APFS), NOT mtime: an
+// actively-written session always has a fresh mtime, so keying on mtime
+// would re-push the full history of every active session on daemon restart.
+export function decideInitialOffset(stats: InitialOffsetStats, nowMs = Date.now()): number {
+  return nowMs - stats.birthtimeMs < NEW_FILE_WINDOW_MS ? 0 : stats.size;
 }
 
 const parsers: Record<Tool, {
@@ -829,16 +1057,12 @@ export function startDaemon(config: Config): void {
     [join(homedir(), ".codex", "sessions"), "codex"],
   ];
 
-  const onChange = (tool: Tool) => async (path: string) => {
-    if (!path.endsWith(".jsonl")) return;
-    let st = states.get(path);
-    if (!st) {
-      // First sight of a pre-existing file: start at end (only new content).
-      st = { offset: statSync(path).size };
-      states.set(path, st);
-      return;
-    }
+  async function processFile(tool: Tool, path: string, st: FileState): Promise<void> {
     if (st.denied) return;
+    if (st.offset === null) st.offset = decideInitialOffset(statSync(path));
+    // An EOF-initialized offset can land mid-line of an in-flight write, so
+    // the first read may yield one garbage fragment; the parsers return []
+    // for malformed JSON, so no special handling is needed.
     const { lines, newOffset } = await readNewLines(path, st.offset);
     st.offset = newOffset;
     const events: ParsedEvent[] = [];
@@ -856,27 +1080,61 @@ export function startDaemon(config: Config): void {
       events.push(...parsers[tool].parse(line));
     }
     if (st.meta && events.length) pusher.enqueue(st.meta, events);
+  }
+
+  const onFsEvent = (tool: Tool) => (path: string): void => {
+    if (!path.endsWith(".jsonl")) return;
+    let st = states.get(path);
+    if (!st) {
+      st = { offset: null, chain: Promise.resolve() };
+      states.set(path, st);
+    }
+    const state = st;
+    // The catch keeps the chain alive and absorbs tailer/stat errors (e.g.
+    // ENOENT on a deleted file) so the daemon never crashes or leaks an
+    // unhandled rejection.
+    state.chain = state.chain
+      .then(() => processFile(tool, path, state))
+      .catch((err) => { console.error(`[collector] ${path}: ${String(err)}`); });
   };
 
   for (const [root, tool] of roots) {
-    const handler = onChange(tool);
-    watch(root, { ignoreInitial: false, persistent: true })
-      .on("add", (p) => { handler(p); })
-      .on("change", (p) => { handler(p); });
-    console.log(`[collector] watching ${root} (${tool})`);
+    const handler = onFsEvent(tool);
+    watch(root, {
+      ignoreInitial: false,
+      persistent: true,
+      // Skip non-transcript files at the watcher level (directories must not
+      // be ignored or recursion stops). The handler filters again as a guard.
+      ignored: (p, stats) => Boolean(stats?.isFile()) && !p.endsWith(".jsonl"),
+    })
+      .on("add", handler)
+      .on("change", handler)
+      // Drop state on delete so a recreated file re-initializes its offset
+      // instead of silently dying on a stale one.
+      .on("unlink", (p) => { states.delete(p); })
+      // EMFILE/EPERM and friends must not crash the daemon. A missing root
+      // is tolerated by chokidar v5 (verified: ready fires, no error).
+      .on("error", (err) => { console.error(`[collector] watcher ${root}: ${String(err)}`); });
+    console.error(`[collector] watching ${root} (${tool})`);
   }
-  setInterval(() => { pusher.flush(); }, 2000);
+  setInterval(() => { void pusher.flush(); }, FLUSH_INTERVAL_MS);
 }
 ```
 
-Note: on `add` of pre-existing files the state initializes at EOF, so history is not re-pushed; new files seen *after* startup also init at EOF on `add` then push subsequent appends — acceptable for MVP (loses only the first lines written before the first `change` event of a brand-new session; in practice chokidar fires `add` when the file is created with its first line already written, so at most one line of warm-up is skipped... verify in smoke test; if the first user prompt is missed, change the `add` handler to init at offset 0 for files younger than 10s).
+Note: on first sight of a file, `decideInitialOffset` reads from 0 only when the file was *created* within the last 10s (brand-new session — chokidar fires `add` with the first lines already written, and starting at EOF would drop the opening user prompt). Older files start at EOF so history is not re-pushed, including on daemon restart. An EOF-initialized offset can land mid-line of an in-flight write; the parsers return `[]` for the resulting garbage fragment, so no special handling is needed.
 
 `packages/collector/src/index.ts`:
 ```ts
 import { loadConfig } from "./config.js";
 import { startDaemon } from "./daemon.js";
 
-startDaemon(loadConfig());
+try {
+  startDaemon(loadConfig());
+} catch (err) {
+  // loadConfig produces an actionable message; a stack trace adds only noise.
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
 ```
 
 Add to collector `package.json` scripts: `"start": "node dist/index.js"`.
