@@ -23,6 +23,19 @@ const outputLine = JSON.stringify({
   timestamp: "2026-02-04T06:03:06.000Z", type: "response_item",
   payload: { type: "function_call_output", call_id: "c1", output: "Done!" },
 });
+// Real Codex (~0.130.0) emits apply_patch as custom_tool_call with the patch
+// text RAW in payload.input (shape verified against ~/.codex/sessions rollouts).
+const customCallLine = JSON.stringify({
+  timestamp: "2026-02-01T06:27:08.473Z", type: "response_item",
+  payload: { type: "custom_tool_call", status: "completed",
+    call_id: "call_pHBBooZmhHJKSjNfmskaD4CH", name: "apply_patch",
+    input: "*** Begin Patch\n*** Update File: /Users/ycy/PersonalOS/02-Systems/生存系统.md\n@@\n-a\n+b\n*** End Patch" },
+});
+const customOutputLine = JSON.stringify({
+  timestamp: "2026-02-01T06:27:08.530Z", type: "response_item",
+  payload: { type: "custom_tool_call_output", call_id: "call_pHBBooZmhHJKSjNfmskaD4CH",
+    output: '{"output":"Success. Updated the following files:\\nM 生存系统.md\\n","metadata":{"exit_code":0,"duration_seconds":0.1}}' },
+});
 
 describe("parseCodexLine", () => {
   it("parses user_message", () => {
@@ -38,6 +51,17 @@ describe("parseCodexLine", () => {
   });
   it("parses function_call_output", () => {
     expect(parseCodexLine(outputLine)[0]).toMatchObject({ type: "tool_result", text: "Done!" });
+  });
+  it("parses custom_tool_call apply_patch with raw payload.input", () => {
+    const [e] = parseCodexLine(customCallLine);
+    expect(e).toMatchObject({ type: "tool_use", toolName: "apply_patch" });
+    expect(e.filesTouched).toEqual(["/Users/ycy/PersonalOS/02-Systems/生存系统.md"]);
+    expect(e.text).toContain("*** Begin Patch");
+  });
+  it("parses custom_tool_call_output", () => {
+    const [e] = parseCodexLine(customOutputLine);
+    expect(e).toMatchObject({ type: "tool_result" });
+    expect(e.text).toContain("Success. Updated the following files");
   });
   it("skips reasoning/token_count/session_meta/malformed", () => {
     for (const t of ["reasoning", "token_count"]) {
@@ -60,6 +84,13 @@ describe("parseCodexLine robustness", () => {
     expect(parseCodexLine(JSON.stringify({ type: "response_item", payload: [1, 2] }))).toEqual([]);
     expect(parseCodexLine(JSON.stringify({ type: "response_item", payload: null }))).toEqual([]);
   });
+  it("handles non-string custom_tool_call input without extracting files", () => {
+    const line = JSON.stringify({
+      timestamp: "t", type: "response_item",
+      payload: { type: "custom_tool_call", name: "apply_patch", input: { nested: true } },
+    });
+    expect(parseCodexLine(line)[0]).toMatchObject({ type: "tool_use", text: "", filesTouched: [] });
+  });
   it("skips non-object elements in assistant message content", () => {
     const line = JSON.stringify({
       timestamp: "t", type: "response_item",
@@ -81,6 +112,21 @@ describe("parseCodexLine schema bound clamping", () => {
     const [e] = parseCodexLine(line);
     expect(e.toolName).toHaveLength(200);
     expect(e.ts).toHaveLength(64);
+  });
+  it("clamps oversized custom_tool_call toolName to 200 chars", () => {
+    const line = JSON.stringify({
+      timestamp: "t", type: "response_item",
+      payload: { type: "custom_tool_call", name: "X".repeat(250), input: "" },
+    });
+    expect(parseCodexLine(line)[0].toolName).toHaveLength(200);
+  });
+  it("drops custom_tool_call apply_patch file paths longer than 1024 chars", () => {
+    const line = JSON.stringify({
+      timestamp: "t", type: "response_item",
+      payload: { type: "custom_tool_call", name: "apply_patch",
+        input: `*** Begin Patch\n*** Update File: /a/${"x".repeat(1100)}\n*** End Patch` },
+    });
+    expect(parseCodexLine(line)[0].filesTouched).toEqual([]);
   });
   it("drops apply_patch file paths longer than 1024 chars", () => {
     const patch = `*** Begin Patch\n*** Update File: /a/${"x".repeat(1100)}\n*** End Patch`;
