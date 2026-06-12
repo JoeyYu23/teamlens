@@ -1,6 +1,7 @@
 import Fastify, { type FastifyError } from "fastify";
 import cors from "@fastify/cors";
 import { registerIngest } from "./ingest.js";
+import { registerRoutes } from "./routes.js";
 
 export function buildApp(onIngest?: (sessionId: string) => void) {
   // The collector can legitimately send 500 events x 30k chars (~15MB);
@@ -16,5 +17,6 @@ export function buildApp(onIngest?: (sessionId: string) => void) {
   });
   app.register(cors, { origin: true });
   registerIngest(app, onIngest);
+  registerRoutes(app);
   return app;
 }
