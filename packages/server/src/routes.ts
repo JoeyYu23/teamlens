@@ -13,6 +13,8 @@ const HistoryQuery = z.object({
   pageSize: z.coerce.number().int().min(1).max(100).default(50),
 });
 
+// O(n²·f) over active sessions; switch to an inverted file→sessions index
+// if the active count grows.
 export function computeOverlaps(
   rows: Array<{ id: string; files_touched_agg: string[] }>,
 ): Map<string, string[]> {
@@ -28,6 +30,7 @@ export function computeOverlaps(
 
 export function registerRoutes(app: FastifyInstance) {
   app.get("/api/now", async () => {
+    // TODO: scope by team_id when reads get auth
     const r = await pool.query(`
       select s.id, s.tool, s.project_path, s.git_branch, s.status, s.last_activity_at,
              m.name as member_name,
@@ -64,7 +67,7 @@ export function registerRoutes(app: FastifyInstance) {
     const q = parsed.data;
     const conds = ["s.status = 'ended'"];
     const params: unknown[] = [];
-    if (q.member) { params.push(q.member); conds.push(`s.member_id = $${params.length}`); }
+    if (q.member !== undefined) { params.push(q.member); conds.push(`s.member_id = $${params.length}`); }
     if (q.project) { params.push(q.project); conds.push(`s.project_path = $${params.length}`); }
     params.push(q.pageSize, (q.page - 1) * q.pageSize);
     const r = await pool.query(`
@@ -72,7 +75,7 @@ export function registerRoutes(app: FastifyInstance) {
       from sessions s join members m on m.id = s.member_id
       left join summaries su on su.session_id = s.id
       where ${conds.join(" and ")}
-      order by s.last_activity_at desc
+      order by s.last_activity_at desc, s.id desc
       limit $${params.length - 1} offset $${params.length}`, params);
     return { sessions: r.rows };
   });

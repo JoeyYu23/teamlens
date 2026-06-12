@@ -47,6 +47,9 @@ high-fidelity, zero-interruption information flow.
   structural, and most cases reduce to notifying the human.
 - **Search**: history page has member/project filters only. Full-text /
   semantic search is a knowledge-base feature, out of scope.
+- **Read auth**: Read endpoints are unauthenticated in MVP; deployment
+  assumes a trusted network. Read auth ships with productization (and
+  applies to the v1.1 MCP server).
 
 ## Architecture
 
