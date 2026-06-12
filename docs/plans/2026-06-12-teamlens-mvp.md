@@ -55,8 +55,7 @@ packages:
     "moduleResolution": "NodeNext",
     "strict": true,
     "skipLibCheck": true,
-    "declaration": true,
-    "outDir": "dist"
+    "declaration": true
   }
 }
 ```
@@ -87,10 +86,14 @@ Each of `packages/shared`, `packages/collector`, `packages/server` gets:
 }
 ```
 
-`tsconfig.json`:
+`tsconfig.json` (TypeScript 6 requires an explicit `rootDir`, and `outDir` must live here so output lands in each package's own `dist/`):
 ```json
 {
   "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
   "include": ["src"]
 }
 ```
