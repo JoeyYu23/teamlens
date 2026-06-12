@@ -126,4 +126,14 @@ describe("extractClaudeMeta", () => {
     expect(extractClaudeMeta("true")).toBeNull();
     expect(extractClaudeMeta("[1]")).toBeNull();
   });
+  it("clamps oversized sessionId, projectPath, and gitBranch to schema bounds", () => {
+    const line = JSON.stringify({
+      type: "user", sessionId: "s".repeat(200), cwd: `/p/${"x".repeat(1100)}`,
+      gitBranch: "b".repeat(300), timestamp: "t", message: { content: "hi" },
+    });
+    const m = extractClaudeMeta(line);
+    expect(m?.sessionId).toHaveLength(128);
+    expect(m?.projectPath).toHaveLength(1024);
+    expect(m?.gitBranch).toHaveLength(256);
+  });
 });

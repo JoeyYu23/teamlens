@@ -63,6 +63,22 @@ describe("parseCodexLine", () => {
     expect(e).toMatchObject({ type: "tool_result" });
     expect(e.text).toContain("Success. Updated the following files");
   });
+  it("falls back to raw patch-text matching for non-JSON function_call arguments", () => {
+    const line = JSON.stringify({
+      timestamp: "t", type: "response_item",
+      payload: { type: "function_call", name: "apply_patch", call_id: "c2",
+        arguments: "*** Begin Patch\n*** Add File: src/new.ts\n+x\n*** End Patch" },
+    });
+    expect(parseCodexLine(line)[0].filesTouched).toEqual(["src/new.ts"]);
+  });
+  it("skips response_item message with role user", () => {
+    const line = JSON.stringify({
+      timestamp: "t", type: "response_item",
+      payload: { type: "message", role: "user",
+        content: [{ type: "output_text", text: "echoed input" }] },
+    });
+    expect(parseCodexLine(line)).toEqual([]);
+  });
   it("skips reasoning/token_count/session_meta/malformed", () => {
     for (const t of ["reasoning", "token_count"]) {
       expect(parseCodexLine(JSON.stringify({ type: "event_msg", payload: { type: t } }))).toEqual([]);
@@ -90,6 +106,17 @@ describe("parseCodexLine robustness", () => {
       payload: { type: "custom_tool_call", name: "apply_patch", input: { nested: true } },
     });
     expect(parseCodexLine(line)[0]).toMatchObject({ type: "tool_use", text: "", filesTouched: [] });
+  });
+  it("treats non-string message/arguments/output as empty text", () => {
+    const cases = [
+      { type: "event_msg", payload: { type: "user_message", message: 42 } },
+      { type: "response_item", payload: { type: "function_call", name: "x", arguments: { a: 1 } } },
+      { type: "response_item", payload: { type: "function_call_output", output: ["x"] } },
+      { type: "response_item", payload: { type: "custom_tool_call_output", output: 7 } },
+    ];
+    for (const c of cases) {
+      expect(parseCodexLine(JSON.stringify({ timestamp: "t", ...c }))[0].text).toBe("");
+    }
   });
   it("skips non-object elements in assistant message content", () => {
     const line = JSON.stringify({
@@ -137,6 +164,18 @@ describe("parseCodexLine schema bound clamping", () => {
     });
     expect(parseCodexLine(line)[0].filesTouched).toEqual([]);
   });
+  it("caps extracted apply_patch files at 100", () => {
+    const patch = [
+      "*** Begin Patch",
+      ...Array.from({ length: 101 }, (_, i) => `*** Update File: src/f${i}.ts`),
+      "*** End Patch",
+    ].join("\n");
+    const line = JSON.stringify({
+      timestamp: "t", type: "response_item",
+      payload: { type: "custom_tool_call", name: "apply_patch", input: patch },
+    });
+    expect(parseCodexLine(line)[0].filesTouched).toHaveLength(100);
+  });
   it("keeps 30k-truncated text well-formed across surrogate pairs", () => {
     // Leading "a" shifts the 30k cut into the middle of a surrogate pair.
     const line = JSON.stringify({
@@ -173,5 +212,14 @@ describe("extractCodexMeta", () => {
       payload: { id: "s1", cwd: "/p" },
     });
     expect(extractCodexMeta(line)?.ts).toHaveLength(64);
+  });
+  it("clamps oversized sessionId and projectPath to schema bounds", () => {
+    const line = JSON.stringify({
+      timestamp: "t", type: "session_meta",
+      payload: { id: "s".repeat(200), cwd: `/p/${"x".repeat(1100)}` },
+    });
+    const m = extractCodexMeta(line);
+    expect(m?.sessionId).toHaveLength(128);
+    expect(m?.projectPath).toHaveLength(1024);
   });
 });

@@ -1,19 +1,15 @@
-import type { SessionEvent } from "@teamlens/shared";
-import { clamp, parseRecord, MAX_TEXT, MAX_TOOL_NAME, MAX_TS, MAX_FILE_PATH } from "./util.js";
+import {
+  asRecord, clamp, parseRecord, MAX_TEXT, MAX_TOOL_NAME, MAX_TS, MAX_FILE_PATH,
+  MAX_SESSION_ID, MAX_PROJECT_PATH, MAX_GIT_BRANCH, type LineMeta, type ParsedEvent,
+} from "./util.js";
+
+// Re-export shared parser types so existing imports keep working.
+export type { ParsedEvent, LineMeta } from "./util.js";
 
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 // Edit-content payloads are noise in a digest; the file path carries the signal.
 const DIGEST_OMIT_KEYS = new Set(["old_string", "new_string", "edits", "new_source"]);
 const MAX_DIGEST_VALUE = 200;
-
-export type ParsedEvent = Omit<SessionEvent, "toolName"> & { toolName?: string };
-
-export interface LineMeta {
-  sessionId: string;
-  projectPath: string;
-  gitBranch?: string;
-  ts: string;
-}
 
 function blockContentToText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -63,17 +59,15 @@ export function parseClaudeLine(raw: string): ParsedEvent[] {
 
   const out: ParsedEvent[] = [];
   for (const b of msg.content as unknown[]) {
-    if (!b || typeof b !== "object") continue;
-    const block = b as Record<string, unknown>;
+    const block = asRecord(b);
+    if (!block) continue;
     if (block.type === "text") {
       const text = typeof block.text === "string" ? block.text : "";
       const type = obj.type === "assistant" ? "assistant_msg" : "user_prompt";
       out.push({ ts, type, text: clamp(text, MAX_TEXT), filesTouched: [] });
     } else if (block.type === "tool_use") {
       const name = clamp(String(block.name ?? ""), MAX_TOOL_NAME);
-      const input = block.input !== null && typeof block.input === "object"
-        ? (block.input as Record<string, unknown>)
-        : {};
+      const input = asRecord(block.input) ?? {};
       out.push({
         ts, type: "tool_use", toolName: name,
         text: clamp(toolUseDigest(input), MAX_TEXT),
@@ -92,9 +86,9 @@ export function extractClaudeMeta(raw: string): LineMeta | null {
   if (obj.type !== "user" && obj.type !== "assistant") return null;
   if (typeof obj.sessionId !== "string" || typeof obj.cwd !== "string") return null;
   return {
-    sessionId: obj.sessionId,
-    projectPath: obj.cwd,
-    gitBranch: typeof obj.gitBranch === "string" ? obj.gitBranch : undefined,
+    sessionId: clamp(obj.sessionId, MAX_SESSION_ID),
+    projectPath: clamp(obj.cwd, MAX_PROJECT_PATH),
+    gitBranch: typeof obj.gitBranch === "string" ? clamp(obj.gitBranch, MAX_GIT_BRANCH) : undefined,
     ts: clamp(String(obj.timestamp ?? ""), MAX_TS),
   };
 }

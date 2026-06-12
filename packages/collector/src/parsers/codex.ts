@@ -1,14 +1,10 @@
-import type { ParsedEvent, LineMeta } from "./claude.js";
-import { clamp, parseRecord, MAX_TEXT, MAX_TOOL_NAME, MAX_TS, MAX_FILE_PATH } from "./util.js";
+import {
+  asRecord, clamp, parseRecord, MAX_TEXT, MAX_TOOL_NAME, MAX_TS, MAX_FILE_PATH,
+  MAX_SESSION_ID, MAX_PROJECT_PATH, type LineMeta, type ParsedEvent,
+} from "./util.js";
 
 const PATCH_FILE_RE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm;
 const MAX_PATCH_FILES = 100;
-
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return v !== null && typeof v === "object" && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : null;
-}
 
 function patchFilesFromText(input: string): string[] {
   return [...input.matchAll(PATCH_FILE_RE)]
@@ -47,7 +43,8 @@ export function parseCodexLine(raw: string): ParsedEvent[] {
   const ts = clamp(String(obj.timestamp ?? ""), MAX_TS);
 
   if (obj.type === "event_msg" && p.type === "user_message") {
-    return [{ ts, type: "user_prompt", text: clamp(String(p.message ?? ""), MAX_TEXT), filesTouched: [] }];
+    const message = typeof p.message === "string" ? p.message : "";
+    return [{ ts, type: "user_prompt", text: clamp(message, MAX_TEXT), filesTouched: [] }];
   }
   if (obj.type !== "response_item") return [];
 
@@ -57,7 +54,7 @@ export function parseCodexLine(raw: string): ParsedEvent[] {
   }
   if (p.type === "function_call") {
     const name = clamp(String(p.name ?? ""), MAX_TOOL_NAME);
-    const args = String(p.arguments ?? "");
+    const args = typeof p.arguments === "string" ? p.arguments : "";
     return [{
       ts, type: "tool_use", toolName: name, text: clamp(args, MAX_TEXT),
       filesTouched: name === "apply_patch" ? patchFiles(args) : [],
@@ -73,7 +70,8 @@ export function parseCodexLine(raw: string): ParsedEvent[] {
     }];
   }
   if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
-    return [{ ts, type: "tool_result", text: clamp(String(p.output ?? ""), MAX_TEXT), filesTouched: [] }];
+    const output = typeof p.output === "string" ? p.output : "";
+    return [{ ts, type: "tool_result", text: clamp(output, MAX_TEXT), filesTouched: [] }];
   }
   return [];
 }
@@ -83,5 +81,9 @@ export function extractCodexMeta(raw: string): LineMeta | null {
   if (!obj || obj.type !== "session_meta") return null;
   const p = asRecord(obj.payload);
   if (!p || typeof p.id !== "string" || typeof p.cwd !== "string") return null;
-  return { sessionId: p.id, projectPath: p.cwd, ts: clamp(String(obj.timestamp ?? ""), MAX_TS) };
+  return {
+    sessionId: clamp(p.id, MAX_SESSION_ID),
+    projectPath: clamp(p.cwd, MAX_PROJECT_PATH),
+    ts: clamp(String(obj.timestamp ?? ""), MAX_TS),
+  };
 }
