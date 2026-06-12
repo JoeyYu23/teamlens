@@ -7,6 +7,12 @@ describe("config", () => {
     expect(() => ConfigSchema.parse({ serverUrl: "http://x" })).toThrow();
   });
 
+  it("rejects a serverUrl that is not a valid URL", () => {
+    expect(() =>
+      ConfigSchema.parse({ serverUrl: "not a url", token: "t", allowlist: [] }),
+    ).toThrow();
+  });
+
   it("rejects empty or non-absolute allowlist entries", () => {
     // An empty entry would match every path via startsWith("/") — privacy hole.
     expect(() =>
@@ -35,5 +41,23 @@ describe("config", () => {
   it("never matches empty or non-absolute allowlist entries (defense in depth)", () => {
     expect(isAllowed("/Users/ycy/teamlens", [""])).toBe(false);
     expect(isAllowed("/Users/ycy/teamlens", ["Users/ycy"])).toBe(false);
+  });
+
+  it("normalizes '..' so lexical traversal cannot escape an allowlisted dir", () => {
+    const allow = ["/Users/ycy/teamlens"];
+    expect(isAllowed("/Users/ycy/teamlens/../private", allow)).toBe(false);
+    expect(isAllowed("/Users/ycy/teamlens/packages/../src", allow)).toBe(true);
+  });
+
+  it("normalizes '..' in allowlist entries", () => {
+    // Entry normalizes to /Users/ycy/private.
+    const allow = ["/Users/ycy/teamlens/../private"];
+    expect(isAllowed("/Users/ycy/private/sub", allow)).toBe(true);
+    expect(isAllowed("/Users/ycy/teamlens", allow)).toBe(false);
+  });
+
+  it("treats a '/' entry as an explicit allow-everything opt-in", () => {
+    expect(isAllowed("/Users/ycy/anything", ["/"])).toBe(true);
+    expect(isAllowed("/", ["/"])).toBe(true);
   });
 });
