@@ -1,13 +1,32 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchNow, type NowSession } from "../api";
 import { useLive } from "../useLive";
 import { SessionCard } from "../components/SessionCard";
 
 export function NowView() {
   const [sessions, setSessions] = useState<NowSession[]>([]);
-  const reload = useCallback(() => { fetchNow().then((d) => setSessions(d.sessions)); }, []);
-  useEffect(reload, [reload]);
-  useLive(reload);
+  const lastReloadAt = useRef(0);
+  const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const reload = useCallback(() => {
+    lastReloadAt.current = Date.now();
+    fetchNow()
+      .then((d) => setSessions(d.sessions ?? []))
+      .catch(() => { /* transient API failure: keep previous state */ });
+  }, []);
+
+  // Trailing throttle: WS broadcasts can arrive several times per second.
+  const scheduleReload = useCallback(() => {
+    if (pending.current) return;
+    const wait = Math.max(0, lastReloadAt.current + 1000 - Date.now());
+    pending.current = setTimeout(() => { pending.current = null; reload(); }, wait);
+  }, [reload]);
+
+  useEffect(() => {
+    reload();
+    return () => { if (pending.current) clearTimeout(pending.current); };
+  }, [reload]);
+  useLive(scheduleReload);
 
   const byMember = Map.groupBy(sessions, (s) => s.member_name);
   return (

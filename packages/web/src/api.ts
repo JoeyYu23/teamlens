@@ -10,9 +10,24 @@ export interface SessionEvent {
   text: string; files_touched: string[];
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, path: string) {
+    super(`API request failed (${status}): ${path}`);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+const getJson = <T>(path: string): Promise<T> =>
+  fetch(path).then((r) => {
+    if (!r.ok) throw new ApiError(r.status, path);
+    return r.json() as Promise<T>;
+  });
+
 export const fetchNow = (): Promise<{ sessions: NowSession[] }> =>
-  fetch("/api/now").then((r) => r.json());
+  getJson("/api/now");
 export const fetchEvents = (id: string, after = 0): Promise<{ events: SessionEvent[] }> =>
-  fetch(`/api/sessions/${id}/events?after=${after}`).then((r) => r.json());
+  getJson(`/api/sessions/${id}/events?after=${after}`);
 export const fetchHistory = (params: URLSearchParams): Promise<{ sessions: NowSession[] }> =>
-  fetch(`/api/history?${params}`).then((r) => r.json());
+  getJson(`/api/history?${params}`);
