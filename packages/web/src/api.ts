@@ -27,7 +27,7 @@ const getJson = <T>(path: string): Promise<T> =>
 
 export const fetchNow = (): Promise<{ sessions: NowSession[] }> =>
   getJson("/api/now");
-export const fetchEvents = (id: string, after = 0): Promise<{ events: SessionEvent[] }> =>
-  getJson(`/api/sessions/${id}/events?after=${after}`);
+export const fetchEvents = (id: string, after = 0, limit = 200): Promise<{ events: SessionEvent[] }> =>
+  getJson(`/api/sessions/${id}/events?after=${after}&limit=${limit}`);
 export const fetchHistory = (params: URLSearchParams): Promise<{ sessions: NowSession[] }> =>
   getJson(`/api/history?${params}`);
