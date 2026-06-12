@@ -1,0 +1,16 @@
+{
+  "name": "@teamlens/collector",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@teamlens/shared": "workspace:*",
+    "chokidar": "^5.0.0",
+    "zod": "^4.4.3"
+  }
+}
