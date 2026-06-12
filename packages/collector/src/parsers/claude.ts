@@ -1,13 +1,9 @@
 import type { SessionEvent } from "@teamlens/shared";
+import { clamp, parseRecord, MAX_TEXT, MAX_TOOL_NAME, MAX_TS, MAX_FILE_PATH } from "./util.js";
 
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 // Edit-content payloads are noise in a digest; the file path carries the signal.
 const DIGEST_OMIT_KEYS = new Set(["old_string", "new_string", "edits", "new_source"]);
-// Bounds mirror SessionEventSchema limits; the parser is the designated clamp point.
-const MAX_TEXT = 30_000;
-const MAX_TOOL_NAME = 200;
-const MAX_TS = 64;
-const MAX_FILE_PATH = 1024;
 const MAX_DIGEST_VALUE = 200;
 
 export type ParsedEvent = Omit<SessionEvent, "toolName"> & { toolName?: string };
@@ -17,19 +13,6 @@ export interface LineMeta {
   projectPath: string;
   gitBranch?: string;
   ts: string;
-}
-
-// Slicing UTF-16 can split a surrogate pair; toWellFormed repairs the cut edge.
-function clamp(s: string, max: number): string {
-  return s.length > max ? s.slice(0, max).toWellFormed() : s;
-}
-
-// JSON.parse succeeds for literal null/true/42/arrays; only plain objects are usable lines.
-function parseRecord(raw: string): Record<string, unknown> | null {
-  let parsed: unknown;
-  try { parsed = JSON.parse(raw); } catch { return null; }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-  return parsed as Record<string, unknown>;
 }
 
 function blockContentToText(content: unknown): string {
