@@ -7,7 +7,7 @@ export function SessionCard({ s }: { s: NowSession }) {
     <Link to={`/sessions/${s.id}`}
       className="block rounded-lg border border-zinc-700 bg-zinc-900 p-4 hover:border-zinc-500">
       <div className="text-sm text-zinc-400">
-        {s.status_emoji} {s.member_name} · {repo}{s.git_branch ? ` · ${s.git_branch}` : ""}
+        <span aria-hidden="true">{s.status_emoji}</span> {s.member_name} · {repo}{s.git_branch ? ` · ${s.git_branch}` : ""}
       </div>
       <div className="mt-1 text-zinc-100">{s.one_liner || "(summarizing…)"}</div>
       {s.files_touched_agg.length > 0 && (
