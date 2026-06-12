@@ -38,16 +38,28 @@ export function registerIngest(app: FastifyInstance, onIngest?: (sessionId: stri
     const client = await pool.connect();
     try {
       await client.query("begin");
-      await client.query(
+      // The DO UPDATE ... WHERE clause guards against cross-member session
+      // hijack: a conflicting session owned by another member updates 0 rows.
+      const upserted = await client.query(
         `insert into sessions (id, team_id, member_id, tool, project_path, git_branch, status, started_at, last_activity_at)
          values ($1, $2, $3, $4, $5, $6, 'active', $7, $8)
          on conflict (id) do update
-           set last_activity_at = excluded.last_activity_at, status = 'active',
-               git_branch = coalesce(excluded.git_branch, sessions.git_branch)`,
+           set last_activity_at = greatest(excluded.last_activity_at, sessions.last_activity_at),
+               status = 'active',
+               git_branch = coalesce(excluded.git_branch, sessions.git_branch)
+           where sessions.member_id = excluded.member_id
+         returning id`,
         [session.sessionId, member.team_id, member.id, session.tool,
          session.projectPath, session.gitBranch ?? null, session.startedAt, lastTs],
       );
+      if (upserted.rowCount === 0) {
+        await client.query("rollback");
+        return reply.code(403).send({ error: "forbidden" });
+      }
       if (events.length > 0) {
+        // TODO(idempotency): batches carry no idempotency key in the MVP, so a
+        // collector retry after a lost response duplicates events. Accepted
+        // consciously; revisit with a per-batch key + unique index if needed.
         const { text, params } = buildEventInsert(session.sessionId, events);
         await client.query(text, params);
       }
@@ -73,7 +85,13 @@ export function registerIngest(app: FastifyInstance, onIngest?: (sessionId: stri
     } finally {
       client.release();
     }
-    onIngest?.(session.sessionId);
+    // A throwing broadcast callback must not turn a committed batch into a
+    // 500 (the collector would retry and duplicate the already-stored events).
+    try {
+      onIngest?.(session.sessionId);
+    } catch (err) {
+      console.error("[ingest] onIngest callback failed", err);
+    }
     return { ok: true, inserted: events.length };
   });
 }
