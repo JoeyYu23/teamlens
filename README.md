@@ -53,7 +53,11 @@ node packages/server/dist/migrate.js
 createdb teamlens_test
 DATABASE_URL=postgres://localhost/teamlens_test node packages/server/dist/migrate.js
 
-# 2. Collector config
+# 2. Add teammates (one row per member; each member puts their own token
+#    in their own ~/.teamlens/config.json on their machine)
+psql teamlens -c "insert into members (team_id, name, collector_token) values (1, 'alice', 'a-strong-random-token');"
+
+# 3. Collector config
 mkdir -p ~/.teamlens
 cat > ~/.teamlens/config.json <<'EOF'
 {
@@ -63,7 +67,7 @@ cat > ~/.teamlens/config.json <<'EOF'
 }
 EOF
 
-# 3. Summaries (optional but recommended)
+# 4. Summaries (optional but recommended)
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
@@ -99,7 +103,14 @@ minutes, and move to History after 30.
 
 MVP: live now-view with summary cards and decision flags, file-overlap
 markers, session drill-down with live timeline, history with filters.
-Read endpoints are unauthenticated — deploy on a trusted network only.
+
+Known gaps (accepted for MVP):
+
+- Read endpoints are unauthenticated — deploy on a trusted network only.
+- The collector keeps file offsets in memory — a daemon restart can drop
+  events written while it was down (by design, MVP).
+- Duplicate events are possible when the collector retries a push whose
+  response was lost (`TODO(idempotency)` in ingest).
 
 Deferred ([design doc](docs/plans/2026-06-12-teamlens-design.md)):
 

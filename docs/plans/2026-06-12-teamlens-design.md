@@ -93,8 +93,8 @@ PostgreSQL, five tables, all with `team_id`:
 |-------|--------|
 | `teams` | id, name (reserved for productization) |
 | `members` | id, team_id, name, collector_token |
-| `sessions` | id, team_id, member_id, tool (`claude_code`\|`codex`), project_path, git_repo, git_branch, status (`active`\|`idle`\|`ended`), started_at, last_activity_at |
-| `events` | id, session_id, seq, ts, type (`user_prompt`\|`assistant_msg`\|`tool_use`\|`tool_result`), content (jsonb, unified schema), files_touched (text[]) |
+| `sessions` | id, team_id, member_id, tool (`claude_code`\|`codex`), project_path, git_branch, status (`active`\|`idle`\|`ended`), started_at, last_activity_at |
+| `events` | id (bigserial), session_id, ts, type (`user_prompt`\|`assistant_msg`\|`tool_use`\|`tool_result`), content (jsonb, unified schema), files_touched (text[]) |
 | `summaries` | session_id (1:1), one_liner, current_task, status_emoji, files_touched_agg (text[]), decision_flags (jsonb), updated_at |
 
 - `events.content` uses the unified schema (role + text + tool name +
@@ -107,6 +107,11 @@ PostgreSQL, five tables, all with `team_id`:
 - `summaries` stores only the latest card (no history — YAGNI).
 - `events` will later gain a `source` field to distinguish human sessions
   from agent MCP queries (reserved for v1.1+).
+- As-built deltas: `sessions.git_repo` was dropped (the UI derives the repo
+  name from the `project_path` basename); `events.seq` was replaced by the
+  bigserial `id`, which doubles as the pagination cursor and the summary
+  worker's sweep cursor. The History UI currently exposes only the project
+  filter (the member filter exists in the API; UI deferred).
 
 ## Summary Pipeline
 

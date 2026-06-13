@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+// Naming boundary (intentional): the ingest path accepts camelCase wire
+// fields defined here; read endpoints emit snake_case DB column projections.
 export const ToolSchema = z.enum(["claude_code", "codex"]);
 export type Tool = z.infer<typeof ToolSchema>;
 
