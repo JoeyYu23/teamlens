@@ -42,8 +42,13 @@ create table if not exists summaries (
   files_touched_agg text[] not null default '{}',
   decision_flags jsonb not null default '[]',
   dirty boolean not null default true,
+  -- Sweep cursor: highest events.id already summarized. An id cursor (not ts)
+  -- is immune to collector/server clock skew stranding events forever.
+  last_event_id bigint not null default 0,
   updated_at timestamptz not null default now()
 );
+-- Idempotent upgrade for databases created before the cursor existed.
+alter table summaries add column if not exists last_event_id bigint not null default 0;
 
 insert into teams (id, name) values (1, 'default') on conflict do nothing;
 -- Explicit-id seed does not advance the serial sequence; bump it so future inserts don't collide.

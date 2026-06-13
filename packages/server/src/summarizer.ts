@@ -61,10 +61,12 @@ export function buildSummaryInput(prevSummary: string, events: EventRow[]): stri
   const lines = events.map((e) => {
     const text = e.text.length > 500 ? `${e.text.slice(0, 500)}…` : e.text;
     const files = e.files_touched.length ? ` files=${e.files_touched.join(",")}` : "";
-    return `[${e.type}${e.tool_name ? `:${e.tool_name}` : ""}]${files} ${text.replaceAll("\n", " ")}`;
+    // Strip newlines from the WHOLE assembled line: tool_name and filenames
+    // are as untrusted as the text, and new fields stay covered automatically.
+    return `[${e.type}${e.tool_name ? `:${e.tool_name}` : ""}]${files} ${text}`.replaceAll("\n", " ");
   });
-  // Newlines are stripped from both the previous card and event text so no
-  // untrusted value can fabricate extra [event] lines or section headers.
+  // Same for the previous card so no untrusted value can fabricate extra
+  // [event] lines or section headers.
   return `PREVIOUS CARD: ${(prevSummary || "(none)").replaceAll("\n", " ")}\n\nNEW EVENTS:\n${lines.join("\n")}`;
 }
 
@@ -81,7 +83,9 @@ export function fallbackCard(events: EventRow[]): SummaryCard {
 type CallModel = (system: string, user: string) => Promise<unknown>;
 
 async function callAnthropic(system: string, user: string): Promise<unknown> {
-  const client = new Anthropic();
+  // 30s cap: a hung request must not stall the sweep loop for the SDK's
+  // 10-minute default timeout.
+  const client = new Anthropic({ timeout: 30_000 });
   const res = await client.messages.create({
     model: "claude-haiku-4-5-20251001",
     max_tokens: 600,
@@ -111,37 +115,52 @@ export async function summarizeSession(
   }
 }
 
+// A sweep can outlive its 60s interval when the model API is slow; overlapping
+// sweeps would double-summarize the same dirty rows and waste tokens.
+let sweepInFlight = false;
+
 export async function runSummarySweep(
   onUpdated?: (sessionId: string) => void,
   call?: CallModel,
 ): Promise<void> {
-  const dirty = await pool.query(`
-    select su.session_id, su.one_liner, su.updated_at
-    from summaries su join sessions s on s.id = su.session_id
-    where su.dirty and s.status in ('active', 'idle') limit 10`);
-  for (const row of dirty.rows) {
-    // Per-session guard: a failure here (e.g. a DB write error) must not block
-    // the remaining dirty sessions. Model failures never reach this catch —
-    // summarizeSession already degrades them to the fallback card, so dirty is
-    // cleared on every successful write, fallback or not.
-    try {
-      const ev = await pool.query(
-        `select type, text, tool_name, files_touched from events
-         where session_id = $1 and ts >= $2 order by id limit 100`,
-        [row.session_id, row.updated_at],
-      );
-      if (ev.rows.length === 0) continue;
-      const card = await summarizeSession(row.one_liner, ev.rows, call);
-      await pool.query(
-        `update summaries set one_liner=$2, current_task=$3, status_emoji=$4,
-           decision_flags=$5, dirty=false, updated_at=now()
-         where session_id=$1`,
-        [row.session_id, card.one_liner, card.current_task, card.status_emoji,
-         JSON.stringify(card.decision_flags)],
-      );
-      onUpdated?.(row.session_id);
-    } catch (err) {
-      console.error(`[summarizer] sweep failed for session ${row.session_id}: ${String(err)}`);
+  if (sweepInFlight) return;
+  sweepInFlight = true;
+  try {
+    // Oldest first: with more than 10 dirty rows an unordered LIMIT would pick
+    // arbitrary rows and could starve some sessions indefinitely.
+    const dirty = await pool.query(`
+      select su.session_id, su.one_liner, su.last_event_id
+      from summaries su join sessions s on s.id = su.session_id
+      where su.dirty and s.status in ('active', 'idle')
+      order by su.updated_at asc limit 10`);
+    for (const row of dirty.rows) {
+      // Per-session guard: a failure here (e.g. a DB write error) must not block
+      // the remaining dirty sessions. Model failures never reach this catch —
+      // summarizeSession already degrades them to the fallback card, so dirty is
+      // cleared on every successful write, fallback or not.
+      try {
+        // Cursor on events.id, not ts: collector-supplied timestamps can lag
+        // the server clock, which would strand late events forever.
+        const ev = await pool.query(
+          `select id, type, text, tool_name, files_touched from events
+           where session_id = $1 and id > $2 order by id limit 100`,
+          [row.session_id, row.last_event_id],
+        );
+        if (ev.rows.length === 0) continue;
+        const card = await summarizeSession(row.one_liner, ev.rows, call);
+        await pool.query(
+          `update summaries set one_liner=$2, current_task=$3, status_emoji=$4,
+             decision_flags=$5, last_event_id=$6, dirty=false, updated_at=now()
+           where session_id=$1`,
+          [row.session_id, card.one_liner, card.current_task, card.status_emoji,
+           JSON.stringify(card.decision_flags), ev.rows[ev.rows.length - 1].id],
+        );
+        onUpdated?.(row.session_id);
+      } catch (err) {
+        console.error(`[summarizer] sweep failed for session ${row.session_id}: ${String(err)}`);
+      }
     }
+  } finally {
+    sweepInFlight = false;
   }
 }
